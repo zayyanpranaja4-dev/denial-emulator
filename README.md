@@ -39,3 +39,5 @@ Phone only? In Termux: `pkg install git unzip`, `termux-setup-storage`, unzip th
 
 ## Tests (plain JVM, no Android needed)
 `cd tools/test && javac -d /tmp/t ../../app/src/main/java/org/denialemu/mobile/RfbClient.java RfbClientTest.java && java -cp /tmp/t RfbClientTest`
+
+Built with help from Claude (Anthropic).
