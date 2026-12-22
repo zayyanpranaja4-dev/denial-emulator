@@ -29,5 +29,8 @@ Phone only? In Termux: `pkg install git unzip`, `termux-setup-storage`, unzip th
   custom ARM64 kernel path (virtio support built in) in the app.
 * Untested on real hardware at the time of writing.
 
+Co-authored-by: Claude <noreply@anthropic.com>
+
 ## Tests (plain JVM, no Android needed)
+
 `cd tools/test && javac -d /tmp/t ../../app/src/main/java/org/denialemu/mobile/RfbClient.java RfbClientTest.java && java -cp /tmp/t RfbClientTest`
