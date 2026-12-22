@@ -54,18 +54,28 @@ public class MainActivity extends Activity {
         status.setPadding(0, 24, 0, 24);
         col.addView(status);
 
+        addHeader(col, "Easy mode");
+        col.addView(button("Install + Start (automatic)", v -> easyStart()));
+        col.addView(button("Check status (opens Termux)", v -> runInTermux("doctor", false)));
+
         addHeader(col, "One-time setup");
         col.addView(button("1. Allow Termux control", v -> requestPermissions(
                 new String[] {TermuxBridge.PERMISSION}, 1)));
         col.addView(button("Copy Termux fix command", v -> copyFix()));
         col.addView(button("Open Termux", v -> openTermux()));
+
+        addHeader(col, "Manual steps");
         col.addView(button("2. Install QEMU (opens Termux)", v -> runInTermux("setup", false)));
         col.addView(button("3. Download Denial Mobile, 2.4 GB (opens Termux)", v -> runInTermux("fetch", false)));
+        col.addView(button("4. Download VM kernel (opens Termux)", v -> runInTermux("kernel", false)));
 
         addHeader(col, "Use");
         col.addView(button("Start emulator", v -> startVm()));
         col.addView(button("Open screen", v -> startActivity(new Intent(this, ScreenActivity.class))));
-        col.addView(button("Stop emulator", v -> runInTermux("stop", true)));
+        col.addView(button("Stop emulator", v -> {
+            prefs.edit().putBoolean("autoOpen", false).apply();
+            runInTermux("stop", true);
+        }));
 
         addHeader(col, "Troubleshooting");
         kernelField = new EditText(this);
@@ -91,6 +101,14 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refresh();
+        if (prefs.getBoolean("autoOpen", false)) {
+            new Thread(() -> {
+                if (portOpen(ScreenActivity.VNC_PORT)) {
+                    prefs.edit().putBoolean("autoOpen", false).apply();
+                    ui.post(() -> startActivity(new Intent(this, ScreenActivity.class)));
+                }
+            }).start();
+        }
     }
 
     @Override
@@ -203,6 +221,24 @@ public class MainActivity extends Activity {
             toast("Could not read the bundled script: " + e.getMessage());
             return false;
         }
+    }
+
+    /** Runs "up" in a visible Termux session; the screen opens by itself when the VM answers. */
+    private void easyStart() {
+        new Thread(() -> {
+            if (portOpen(ScreenActivity.VNC_PORT)) {
+                ui.post(() -> startActivity(new Intent(this, ScreenActivity.class)));
+                return;
+            }
+            ui.post(() -> {
+                prefs.edit().putBoolean("autoOpen", true).apply();
+                if (runInTermux("up", false)) {
+                    toast("Follow the progress in Termux. When it says Done, come back here.");
+                } else {
+                    prefs.edit().putBoolean("autoOpen", false).apply();
+                }
+            });
+        }).start();
     }
 
     private void startVm() {

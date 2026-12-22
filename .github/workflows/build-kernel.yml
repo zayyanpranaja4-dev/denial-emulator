@@ -1,0 +1,62 @@
+name: Build VM kernel
+
+# Builds a generic ARM64 kernel for the emulator (QEMU "virt" machine) and publishes it as
+# the "Image" asset of the release tagged kernel-v1. Run it once from the Actions tab.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      KVER: '6.12'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev xz-utils curl
+
+      - name: Download kernel source
+        run: |
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz" -o linux.tar.xz
+          tar -xf linux.tar.xz
+          mv "linux-${KVER}" linux
+
+      - name: Configure
+        working-directory: linux
+        run: |
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make defconfig
+          ./scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/kernel/vm.config"
+          make olddefconfig
+          for o in VIRTIO_PCI VIRTIO_BLK VIRTIO_NET VIRTIO_INPUT DRM_VIRTIO_GPU EXT4_FS F2FS_FS DEVTMPFS DEVTMPFS_MOUNT SERIAL_AMBA_PL011_CONSOLE USB_XHCI_PCI; do
+            grep -q "^CONFIG_${o}=y" .config || { echo "MISSING CONFIG_${o}=y"; exit 1; }
+          done
+
+      - name: Build Image
+        working-directory: linux
+        run: |
+          export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+          make -j"$(nproc)" Image
+          cp arch/arm64/boot/Image "$GITHUB_WORKSPACE/Image"
+          ls -lh "$GITHUB_WORKSPACE/Image"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vm-kernel-Image
+          path: Image
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-v1
+          name: VM kernel (ARM64, Linux 6.12)
+          body: Generic ARM64 kernel for the Denial Mobile Emulator (QEMU virt).
+          files: Image

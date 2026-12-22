@@ -23,14 +23,19 @@ Phone only? In Termux: `pkg install git unzip`, `termux-setup-storage`, unzip th
 4. **Start emulator**. The screen opens when the VM is up.
 5. In Android developer options enable "Disable child process restrictions" so the VM is not killed.
 
+## Version 1.1: easy mode + VM kernel
+* **Install + Start (automatic)** does everything that is still missing: QEMU, image, kernel, boot. The screen opens
+  by itself when you come back to the app.
+* The phone image has no kernel that works inside a VM. Run **Actions -> Build VM kernel -> Run workflow** once
+  (~30-45 min, repo must be Public). The script then downloads `Image` from the release `kernel-v1` automatically.
+  Or download `Image` yourself and put its path in the app's "Custom kernel" field.
+* **Check status** prints a checklist and the next step.
+
 ## Known limits
 * No KVM on most phones: everything is emulated, so expect it to be slow.
 * The phone image ships without a generic kernel. If **Start** fails, run **Diagnostics** and, if needed, set a
   custom ARM64 kernel path (virtio support built in) in the app.
 * Untested on real hardware at the time of writing.
 
-Co-authored-by: Claude <noreply@anthropic.com>
-
 ## Tests (plain JVM, no Android needed)
-
 `cd tools/test && javac -d /tmp/t ../../app/src/main/java/org/denialemu/mobile/RfbClient.java RfbClientTest.java && java -cp /tmp/t RfbClientTest`

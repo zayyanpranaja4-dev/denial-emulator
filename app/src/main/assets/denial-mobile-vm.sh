@@ -1,21 +1,18 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# denial-mobile-vm.sh — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
+# denial-mobile-vm.sh (v2) — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
 #
 # Source: https://manual.denialwm.org/docs/install-on-a-phone/
 #   denial-mobile-<ver>.zip holds userdata.img (the Arch Linux ARM system with Denial, apps, Droidloom).
-#   On a phone the kernel lives in a per-device boot image; QEMU has no such device, so this script
-#   boots userdata.img directly (QEMU "virt" machine, 720x1440 virtio-gpu, VNC on localhost:5901).
+#   Phone kernels live in per-device boot images, so this script boots userdata.img with a generic ARM64
+#   "VM kernel" (built by the "Build VM kernel" workflow of this project) in a QEMU "virt" machine.
 #
 # Usage:
-#   bash denial-mobile-vm.sh setup     # install QEMU + tools
-#   bash denial-mobile-vm.sh fetch     # download (2.4 GB), verify sha256, unpack, convert, inspect
-#   bash denial-mobile-vm.sh boot      # start the VM      (then: VNC viewer -> localhost:5901)
-#   bash denial-mobile-vm.sh log       # follow the console log
-#   bash denial-mobile-vm.sh report    # print a diagnostic report (paste it to Claude if something fails)
-#   bash denial-mobile-vm.sh stop | reset
+#   bash denial-mobile-vm.sh up        # EASY MODE: does everything that is still missing, then starts the VM
+#   bash denial-mobile-vm.sh doctor    # checklist + what to do next
+#   bash denial-mobile-vm.sh setup | fetch | kernel | boot | stop | reset | log | report | clean
 #
-# Needs ~12 GB free storage. Untested on the real image: the kernel is the big unknown
-# (see "find_kernel"). Set KERNEL=/path/to/Image to use your own ARM64 kernel.
+# Needs ~12 GB free storage. VNC display: localhost:5901 (the app shows it for you).
+# Override the kernel with: KERNEL=/path/to/Image bash denial-mobile-vm.sh boot
 
 set -euo pipefail
 
@@ -23,6 +20,8 @@ DIR="${DENIAL_VM_DIR:-$HOME/denial-mobile-vm}"
 VER="${DENIAL_MOBILE_VERSION:-2026.12.06}"
 ZIP="denial-mobile-$VER.zip"
 BASE_URL="${DENIAL_IMAGE_URL:-https://packages.denialwm.org/images}"
+KERNEL_REPO="${DENIAL_KERNEL_REPO:-zayyanpranaja4-dev/denial-emulator}"
+KERNEL_URL="${KERNEL_URL:-https://github.com/$KERNEL_REPO/releases/download/kernel-v1/Image}"
 RAW="$DIR/system.raw"
 OVERLAY="$DIR/overlay.qcow2"
 PIDFILE="$DIR/qemu.pid"
@@ -34,10 +33,13 @@ VM_CPU_MODEL="${VM_CPU_MODEL:-cortex-a72}" # 'max' enables slow pointer-auth emu
 RES_X="${RES_X:-720}"
 RES_Y="${RES_Y:-1440}"
 VNC_DISPLAY="${VNC_DISPLAY:-1}"            # VNC port = 5900 + this
+VNC_PORT=$((5900 + VNC_DISPLAY))
 TB_SIZE="${TB_SIZE:-512}"                  # TCG translation cache, MiB
-KERNEL_APPEND="${KERNEL_APPEND:-root=/dev/vda rw rootwait console=ttyAMA0 earlycon loglevel=6}"
+# fstab=no: ignore the phone's /etc/fstab (its partitions do not exist in a VM).
+KERNEL_APPEND="${KERNEL_APPEND:-root=/dev/vda rw rootwait console=ttyAMA0 earlycon loglevel=6 fstab=no systemd.setenv=LIBGL_ALWAYS_SOFTWARE=1}"
 
-die() { echo "error: $*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 write_helper() {
   mkdir -p "$DIR"
@@ -103,44 +105,51 @@ if __name__ == "__main__":
 PY
 }
 
+# ---- small checks ---------------------------------------------------------------
+
+tools_ok() {
+  local c
+  for c in qemu-system-aarch64 qemu-img python wget unzip debugfs; do
+    command -v "$c" >/dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+vm_running() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; }
+
+avail_gb() { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print int($4/1048576)}'; }
+
+# ---- setup -------------------------------------------------------------------------
+
 setup() {
-  mkdir -p "$DIR"
-  pkg update -y
-  pkg install -y qemu-system-aarch64-headless qemu-utils python wget unzip e2fsprogs file coreutils \
-    || pkg install -y qemu-system-aarch64 qemu-utils python wget unzip e2fsprogs file coreutils
-  write_helper
-  echo "Setup done. Next: bash $0 fetch"
-}
-
-fetch() {
   mkdir -p "$DIR"; write_helper
-  cd "$DIR"
-  wget -c -O "$ZIP" "$BASE_URL/$ZIP"
-  wget -q -O "$ZIP.sha256" "$BASE_URL/$ZIP.sha256" || echo "(no .sha256 file found; skipping zip check)"
-  if [ -s "$ZIP.sha256" ]; then sha256sum -c "$ZIP.sha256"; fi
-  unzip -o -q "$ZIP"
-  local img
-  img="$(find "$DIR" -name userdata.img | head -n1)"
-  [ -n "$img" ] || die "userdata.img not found after unzip"
-  local sums; sums="$(dirname "$img")/SHA256SUMS"
-  if [ -f "$sums" ]; then (cd "$(dirname "$img")" && sha256sum -c SHA256SUMS); fi
-
-  echo "Converting $img ..."
-  rm -f "$RAW"
-  if python "$DIR/sparse2raw.py" "$img" "$RAW"; then
-    echo "converted sparse -> raw"
-  else
-    echo "image is already raw; linking"
-    ln -sf "$img" "$RAW"
-  fi
-  rm -f "$OVERLAY"
-  qemu-img create -f qcow2 -F raw -b "$RAW" "$OVERLAY" >/dev/null
-  inspect
-  echo "Next: bash $0 boot"
+  local i ok=0
+  for i in 1 2 3 4 5; do
+    if pkg update -y; then ok=1; break; fi
+    say "pkg update failed (attempt $i/5). Termux picks a random mirror each time; retrying..."
+    sleep 4
+  done
+  [ "$ok" = 1 ] || die "pkg update keeps failing. Run 'termux-change-repo', choose Mirrors in Asia, then retry."
+  pkg upgrade -y || true
+  ok=0
+  for i in 1 2 3; do
+    if pkg install -y qemu-system-aarch64-headless qemu-utils python wget unzip e2fsprogs file coreutils \
+       || pkg install -y qemu-system-aarch64 qemu-utils python wget unzip e2fsprogs file coreutils; then
+      ok=1; break
+    fi
+    say "install failed (attempt $i/3); retrying..."
+    sleep 4
+  done
+  [ "$ok" = 1 ] || die "could not install QEMU. If you see 'lock', close other Termux sessions and retry."
+  tools_ok || die "QEMU installed but some tools are missing. Run: bash $0 doctor"
+  say "Setup done."
 }
 
-inspect() {
-  [ -e "$RAW" ] || die "no image yet; run: bash $0 fetch"
+# ---- image ---------------------------------------------------------------------------
+
+inspect_to_file() {
   {
     echo "== file =="; file -L "$RAW" || true
     echo "== filesystem =="; dumpe2fs -h "$RAW" 2>&1 | grep -E 'Filesystem (volume name|features|state)|Block count|Block size' || echo "(not ext2/3/4)"
@@ -149,44 +158,139 @@ inspect() {
     echo "== /usr/lib/modules =="; debugfs -R 'ls /usr/lib/modules' "$RAW" 2>&1 | head -n 10 || true
     echo "== /etc/fstab =="; debugfs -R 'cat /etc/fstab' "$RAW" 2>&1 | head -n 20 || true
   } > "$DIR/inspect.txt" 2>&1
+}
+
+inspect() {
+  [ -e "$RAW" ] || die "no image yet; run: bash $0 fetch"
+  inspect_to_file
   cat "$DIR/inspect.txt"
 }
 
-# Kernel lookup order: $KERNEL, a cached copy, then common locations inside the image (ext4 only).
-# Phone kernels normally live in the per-device boot image, so there may be none inside userdata.img.
-find_kernel() {
-  if [ -n "${KERNEL:-}" ]; then [ -r "$KERNEL" ] || die "KERNEL=$KERNEL not readable"; echo "$KERNEL"; return 0; fi
-  if [ -s "$DIR/vm-kernel" ]; then echo "$DIR/vm-kernel"; return 0; fi
-  [ -e "$RAW" ] || die "no image yet; run: bash $0 fetch"
+fetch() {
+  mkdir -p "$DIR"; write_helper
+  tools_ok || die "tools missing; run: bash $0 setup"
+  local free; free="$(avail_gb "$DIR")"
+  if [ -n "$free" ] && [ "$free" -lt 8 ]; then
+    say "WARNING: only ${free} GB free; about 10-12 GB are needed. Free some space if this fails."
+  fi
+  cd "$DIR"
+  wget -c -O "$ZIP" "$BASE_URL/$ZIP"
+  wget -q -O "$ZIP.sha256" "$BASE_URL/$ZIP.sha256" || say "(no .sha256 file found; skipping zip check)"
+  if [ -s "$ZIP.sha256" ]; then sha256sum -c "$ZIP.sha256"; fi
+  unzip -o -q "$ZIP"
+  local img
+  img="$(find "$DIR" -name userdata.img | head -n1)"
+  [ -n "$img" ] || die "userdata.img not found after unzip"
+  local sums; sums="$(dirname "$img")/SHA256SUMS"
+  if [ -f "$sums" ]; then (cd "$(dirname "$img")" && sha256sum -c SHA256SUMS); fi
+
+  say "Converting $img ..."
+  rm -f "$RAW"
+  local rc=0
+  python "$DIR/sparse2raw.py" "$img" "$RAW" || rc=$?
+  case "$rc" in
+    0) say "converted sparse -> raw"; rm -f "$img" ;;   # the raw copy replaces the original (saves space)
+    3) say "image is already raw; linking"; ln -sf "$img" "$RAW" ;;
+    *) die "image conversion failed (code $rc)" ;;
+  esac
+  rm -f "$OVERLAY"
+  qemu-img create -f qcow2 -F raw -b "$RAW" "$OVERLAY" >/dev/null
+  inspect_to_file
+  say "Image ready."
+}
+
+# ---- kernel ---------------------------------------------------------------------------
+
+download_kernel() {
+  say "Downloading the VM kernel from $KERNEL_URL" >&2
+  rm -f "$DIR/vm-kernel.part"
+  if wget -q --show-progress -O "$DIR/vm-kernel.part" "$KERNEL_URL" && [ -s "$DIR/vm-kernel.part" ]; then
+    mv "$DIR/vm-kernel.part" "$DIR/vm-kernel"
+    return 0
+  fi
+  rm -f "$DIR/vm-kernel.part"
+  say "Could not download the VM kernel (is the GitHub repo public, and has 'Build VM kernel' finished?)." >&2
+  return 1
+}
+
+# Last resort: a kernel stored inside the image itself (ext4 only). Phone kernels usually will not boot in QEMU.
+extract_image_kernel() {
+  [ -e "$RAW" ] || return 1
   local cand v
+  rm -f "$DIR/image-kernel"
   for cand in /boot/Image /boot/Image.gz /boot/vmlinuz-linux /boot/vmlinuz; do
     if debugfs -R "stat $cand" "$RAW" 2>/dev/null | grep -q '^Inode:'; then
-      debugfs -R "dump $cand $DIR/vm-kernel" "$RAW" >/dev/null 2>&1 || true
-      if [ -s "$DIR/vm-kernel" ]; then echo "$DIR/vm-kernel"; return 0; fi
+      debugfs -R "dump $cand $DIR/image-kernel" "$RAW" >/dev/null 2>&1 || true
+      if [ -s "$DIR/image-kernel" ]; then return 0; fi
     fi
   done
   for v in $(debugfs -R 'ls -p /usr/lib/modules' "$RAW" 2>/dev/null | awk -F/ 'NF>6 && $6!="" && $6!="." && $6!=".." {print $6}'); do
     if debugfs -R "stat /usr/lib/modules/$v/vmlinuz" "$RAW" 2>/dev/null | grep -q '^Inode:'; then
-      debugfs -R "dump /usr/lib/modules/$v/vmlinuz $DIR/vm-kernel" "$RAW" >/dev/null 2>&1 || true
-      if [ -s "$DIR/vm-kernel" ]; then echo "$DIR/vm-kernel"; return 0; fi
+      debugfs -R "dump /usr/lib/modules/$v/vmlinuz $DIR/image-kernel" "$RAW" >/dev/null 2>&1 || true
+      if [ -s "$DIR/image-kernel" ]; then return 0; fi
     fi
   done
+  rm -f "$DIR/image-kernel"
   return 1
 }
 
+# Order: $KERNEL, cached VM kernel, download (if $1=1), kernel found inside the image.
+resolve_kernel() {
+  if [ -n "${KERNEL:-}" ]; then
+    [ -r "$KERNEL" ] || { say "KERNEL=$KERNEL is not readable" >&2; return 1; }
+    echo "$KERNEL"; return 0
+  fi
+  if [ -s "$DIR/vm-kernel" ]; then echo "$DIR/vm-kernel"; return 0; fi
+  if [ "${1:-0}" = 1 ] && download_kernel; then echo "$DIR/vm-kernel"; return 0; fi
+  if extract_image_kernel; then echo "$DIR/image-kernel"; return 0; fi
+  return 1
+}
+
+kernel() {
+  mkdir -p "$DIR"
+  download_kernel && say "Kernel saved: $DIR/vm-kernel" || die "kernel download failed"
+}
+
+no_kernel_help() {
+  cat >&2 <<EOF
+
+No usable kernel yet. The phone image has none that works in a VM, so this project builds one:
+  1. On GitHub, open your repo -> Actions -> "Build VM kernel" -> Run workflow (takes ~30-45 min).
+  2. When it finishes, run again:  bash $0 up
+     (the kernel is downloaded automatically; the repo must be Public)
+Or download the "Image" file from the repo's Releases page and use:
+  KERNEL=~/storage/downloads/Image bash $0 boot
+EOF
+}
+
+# ---- boot ---------------------------------------------------------------------------------
+
+DEVHELP=""
+DEV_KNOWN=0
+load_devices() {
+  DEVHELP="$(qemu-system-aarch64 -device help 2>&1 || true)"
+  if grep -q 'name "' <<<"$DEVHELP"; then DEV_KNOWN=1; else DEV_KNOWN=0; fi
+}
+has_dev() { [ "$DEV_KNOWN" = 0 ] || grep -q "name \"$1\"" <<<"$DEVHELP"; }
+
 boot() {
   [ -e "$OVERLAY" ] || die "no disk yet; run: bash $0 fetch"
-  if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then die "VM already running"; fi
+  if vm_running; then die "VM already running"; fi
   local kernel
-  if ! kernel="$(find_kernel)"; then
-    cat >&2 <<EOF
-No kernel found inside userdata.img (phone kernels ship in the per-device boot image).
-The VM needs an ARM64 kernel with virtio (PCI, block, net, GPU, input), ext4/f2fs and systemd support
-built in. Provide one with:   KERNEL=/path/to/Image bash $0 boot
-Run 'bash $0 report' and send the output to Claude to pick or build a suitable kernel.
-EOF
-    exit 2
+  if ! kernel="$(resolve_kernel 1)"; then no_kernel_help; exit 2; fi
+
+  load_devices
+  local gpu input=()
+  if has_dev virtio-gpu-pci; then gpu="virtio-gpu-pci,xres=$RES_X,yres=$RES_Y"
+  elif has_dev VGA; then gpu="VGA"
+  elif has_dev bochs-display; then gpu="bochs-display"
+  else die "this QEMU build has no usable display device (virtio-gpu-pci / VGA)"; fi
+  if has_dev virtio-keyboard-pci && has_dev virtio-tablet-pci; then
+    input=(-device virtio-keyboard-pci -device virtio-tablet-pci)
+  else
+    input=(-device qemu-xhci -device usb-kbd -device usb-tablet)
   fi
+
   if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi
   : > "$SERIAL"
 
@@ -196,24 +300,56 @@ EOF
     -kernel "$kernel" -append "$KERNEL_APPEND" \
     -drive "file=$OVERLAY,if=none,id=hd0,format=qcow2,cache=writeback" -device virtio-blk-pci,drive=hd0 \
     -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-    -device "virtio-gpu-pci,xres=$RES_X,yres=$RES_Y" \
-    -device qemu-xhci -device usb-kbd -device usb-tablet \
+    -device "$gpu" \
+    "${input[@]}" \
     -device virtio-rng-pci \
     -display none -vnc "127.0.0.1:$VNC_DISPLAY" \
     -serial "file:$SERIAL" \
     -pidfile "$PIDFILE" -daemonize
 
-  echo "VM started with kernel: $kernel"
-  echo "VNC viewer -> localhost:$((5900 + VNC_DISPLAY))   |   console log: bash $0 log"
-  echo "First start shows Denial's setup (language, Wi-Fi, name, password...)."
+  say "VM started with kernel: $kernel"
+  say "Screen: localhost:$VNC_PORT (the app opens it)  |  console log: bash $0 log"
+}
+
+wait_boot() {
+  local i
+  say "Waiting for the kernel to start (up to 90 s)..."
+  for i in $(seq 1 45); do
+    if grep -qE 'Kernel panic|VFS: Unable to mount|not syncing' "$SERIAL" 2>/dev/null; then
+      say "Boot failed:"; tail -n 20 "$SERIAL"; return 1
+    fi
+    if grep -q 'Linux version' "$SERIAL" 2>/dev/null; then
+      say "Kernel started. Under emulation Denial needs a few more minutes before the screen shows something."
+      return 0
+    fi
+    if ! vm_running; then say "QEMU exited unexpectedly:"; tail -n 20 "$SERIAL" 2>/dev/null || true; return 1; fi
+    sleep 2
+  done
+  say "No kernel output yet. Check: bash $0 log"
+  return 1
+}
+
+up() {
+  tools_ok || setup
+  [ -e "$OVERLAY" ] || fetch
+  if vm_running || port_open "$VNC_PORT"; then
+    say "The emulator is already running. Open the screen from the app."
+    return 0
+  fi
+  boot
+  if ! wait_boot; then
+    say ""; say "Run 'bash $0 report' and send the output to Claude."
+    return 1
+  fi
+  say "Done. Go back to the app: the screen opens automatically."
 }
 
 stop() {
-  [ -f "$PIDFILE" ] || { echo "not running"; return 0; }
+  [ -f "$PIDFILE" ] || { say "not running"; return 0; }
   local pid; pid="$(cat "$PIDFILE")"
   kill "$pid" 2>/dev/null || true
   rm -f "$PIDFILE"
-  echo "stopped (abrupt power-off; the system image itself is untouched, changes live in overlay.qcow2)"
+  say "stopped (abrupt power-off; the system image is untouched, changes live in overlay.qcow2)"
 }
 
 reset() {
@@ -221,18 +357,40 @@ reset() {
   [ -e "$RAW" ] || die "no image yet; run: bash $0 fetch"
   rm -f "$OVERLAY"
   qemu-img create -f qcow2 -F raw -b "$RAW" "$OVERLAY" >/dev/null
-  echo "overlay reset: fresh install state"
+  say "overlay reset: fresh install state"
+}
+
+clean() {
+  rm -f "$DIR/$ZIP" "$DIR/$ZIP.sha256"
+  say "Removed the downloaded zip (the converted system image is kept)."
+}
+
+# ---- diagnostics -------------------------------------------------------------------------
+
+doctor() {
+  local ok="[OK]  " no="[--]  " next=""
+  if tools_ok; then say "${ok}QEMU and tools installed"; else say "${no}QEMU/tools missing"; next="${next:-bash $0 setup}"; fi
+  if [ -e "$RAW" ]; then say "${ok}Denial Mobile image ready"; else say "${no}image not ready (download/convert)"; next="${next:-bash $0 fetch}"; fi
+  if [ -s "$DIR/vm-kernel" ]; then say "${ok}VM kernel present"
+  elif [ -n "${KERNEL:-}" ] && [ -r "${KERNEL:-}" ]; then say "${ok}custom kernel: $KERNEL"
+  else say "${no}VM kernel missing"; next="${next:-bash $0 kernel   (after the 'Build VM kernel' workflow finished)}"; fi
+  if vm_running; then say "${ok}VM process running"; else say "${no}VM not running"; fi
+  if port_open "$VNC_PORT"; then say "${ok}screen server answers on port $VNC_PORT"; else say "${no}nothing on port $VNC_PORT"; fi
+  local free; free="$(avail_gb "$HOME")"
+  say "free storage: ${free:-?} GB"
+  [ -n "$next" ] && say "NEXT: $next" || say "NEXT: bash $0 up"
+  return 0
 }
 
 report() {
   {
-    echo "== denial-mobile-vm report =="
+    echo "== denial-mobile-vm report (v2) =="
     echo "date: $(date -u +%FT%TZ)  version: $VER"
     echo "device: $(getprop ro.product.model 2>/dev/null || true) / android $(getprop ro.build.version.release 2>/dev/null || true)"
     echo "host arch: $(uname -m)"
     qemu-system-aarch64 --version 2>&1 | head -n1 || true
-    echo "free space:"; df -h "$DIR" | tail -n1
-    echo "kernel used: $(find_kernel 2>/dev/null || echo none)"
+    doctor
+    echo "kernel: $(resolve_kernel 0 2>/dev/null || echo none)"
     echo; [ -f "$DIR/inspect.txt" ] && cat "$DIR/inspect.txt"
     echo; echo "== last 80 console lines =="; tail -n 80 "$SERIAL" 2>/dev/null || echo "(no log yet)"
   } 2>&1
@@ -240,15 +398,19 @@ report() {
 
 main() {
   case "${1:-help}" in
+    up)      up ;;
+    doctor)  doctor ;;
     setup)   setup ;;
     fetch)   fetch ;;
     inspect) inspect ;;
+    kernel)  kernel ;;
     boot)    boot ;;
     stop)    stop ;;
     reset)   reset ;;
+    clean)   clean ;;
     log)     tail -f "$SERIAL" ;;
     report)  report ;;
-    *)       sed -n '2,20p' "$0" ;;
+    *)       sed -n '2,15p' "$0" ;;
   esac
 }
 
