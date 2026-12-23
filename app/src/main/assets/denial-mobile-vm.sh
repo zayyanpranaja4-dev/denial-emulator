@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# denial-mobile-vm.sh (v2) — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
+# denial-mobile-vm.sh (v3) — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
 #
 # Source: https://manual.denialwm.org/docs/install-on-a-phone/
 #   denial-mobile-<ver>.zip holds userdata.img (the Arch Linux ARM system with Denial, apps, Droidloom).
@@ -9,7 +9,7 @@
 # Usage:
 #   bash denial-mobile-vm.sh up        # EASY MODE: does everything that is still missing, then starts the VM
 #   bash denial-mobile-vm.sh doctor    # checklist + what to do next
-#   bash denial-mobile-vm.sh setup | fetch | kernel | boot | stop | reset | log | report | clean
+#   bash denial-mobile-vm.sh setup|fetch|kernel|boot|stop|reset|log|errors|report|clean
 #
 # Needs ~12 GB free storage. VNC display: localhost:5901 (the app shows it for you).
 # Override the kernel with: KERNEL=/path/to/Image bash denial-mobile-vm.sh boot
@@ -26,6 +26,7 @@ RAW="$DIR/system.raw"
 OVERLAY="$DIR/overlay.qcow2"
 PIDFILE="$DIR/qemu.pid"
 SERIAL="$DIR/serial.log"
+VMFIX_MARK="$DIR/.vmfix-v1"
 
 VM_CPUS="${VM_CPUS:-4}"
 VM_RAM="${VM_RAM:-3072}"                   # MiB
@@ -36,7 +37,8 @@ VNC_DISPLAY="${VNC_DISPLAY:-1}"            # VNC port = 5900 + this
 VNC_PORT=$((5900 + VNC_DISPLAY))
 TB_SIZE="${TB_SIZE:-512}"                  # TCG translation cache, MiB
 # fstab=no: ignore the phone's /etc/fstab (its partitions do not exist in a VM).
-KERNEL_APPEND="${KERNEL_APPEND:-root=/dev/vda rw rootwait console=ttyAMA0 earlycon loglevel=6 fstab=no systemd.setenv=LIBGL_ALWAYS_SOFTWARE=1}"
+# forward_to_kmsg: service output (e.g. why denial.service crashes) ends up in serial.log and on screen.
+KERNEL_APPEND="${KERNEL_APPEND:-root=/dev/vda rw rootwait console=tty0 console=ttyAMA0 consoleblank=0 loglevel=7 fstab=no systemd.journald.forward_to_kmsg=1 systemd.journald.max_level_kmsg=info systemd.setenv=LIBGL_ALWAYS_SOFTWARE=1 systemd.setenv=DENIAL_NO_VULKAN=1}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -193,7 +195,7 @@ fetch() {
     3) say "image is already raw; linking"; ln -sf "$img" "$RAW" ;;
     *) die "image conversion failed (code $rc)" ;;
   esac
-  rm -f "$OVERLAY"
+  rm -f "$OVERLAY" "$VMFIX_MARK"
   qemu-img create -f qcow2 -F raw -b "$RAW" "$OVERLAY" >/dev/null
   inspect_to_file
   say "Image ready."
@@ -265,6 +267,62 @@ EOF
 
 # ---- boot ---------------------------------------------------------------------------------
 
+
+# ---- VM fixes inside the image ---------------------------------------------------------------
+# The phone image configures Denial for a phone GPU/CPU. In a VM, denial.service aborted (status 134), so we
+# force software GLES and switch off the phone CPU placement. Applied to the base image with debugfs, then
+# the overlay is recreated (the overlay depends on the base image, so it must be rebuilt after a patch).
+apply_vmfix() {
+  [ -e "$RAW" ] || return 1
+  if vm_running; then say "stop the VM first: bash $0 stop" >&2; return 1; fi
+  local w="$DIR/vmfix"
+  rm -rf "$w"; mkdir -p "$w"
+  debugfs -R "dump /etc/denial/session.conf $w/session.conf" "$RAW" >/dev/null 2>&1 || : > "$w/session.conf"
+  if [ -s "$w/session.conf" ]; then sed -i '/^# --- Denial Mobile Emulator VM overrides ---$/,$d' "$w/session.conf"; fi
+  cat >> "$w/session.conf" <<'CONF'
+# --- Denial Mobile Emulator VM overrides ---
+LIBGL_ALWAYS_SOFTWARE=1
+DENIAL_NO_VULKAN=1
+CONF
+  cat > "$w/zz-vm.conf" <<'CONF'
+[Service]
+Environment=DENIAL_CPU_PLACEMENT=0
+Environment=DENIAL_NO_VULKAN=1
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+CONF
+  {
+    echo "rm /etc/denial/session.conf"
+    echo "write $w/session.conf /etc/denial/session.conf"
+    echo "set_inode_field /etc/denial/session.conf mode 0100644"
+    echo "mkdir /etc/systemd"
+    echo "mkdir /etc/systemd/system"
+    echo "mkdir /etc/systemd/system/denial.service.d"
+    echo "rm /etc/systemd/system/denial.service.d/zz-vm.conf"
+    echo "write $w/zz-vm.conf /etc/systemd/system/denial.service.d/zz-vm.conf"
+    echo "set_inode_field /etc/systemd/system/denial.service.d/zz-vm.conf mode 0100644"
+  } > "$w/cmds"
+  debugfs -w -f "$w/cmds" "$RAW" > "$w/debugfs.log" 2>&1 || true
+  if debugfs -R "cat /etc/systemd/system/denial.service.d/zz-vm.conf" "$RAW" 2>/dev/null | grep -q 'DENIAL_CPU_PLACEMENT=0' \
+     && debugfs -R "cat /etc/denial/session.conf" "$RAW" 2>/dev/null | grep -q '^DENIAL_NO_VULKAN=1'; then
+    say "Checking the patched image (can take a minute)..."
+    e2fsck -fy "$RAW" >/dev/null 2>&1 || true
+    rm -f "$OVERLAY"
+    qemu-img create -f qcow2 -F raw -b "$RAW" "$OVERLAY" >/dev/null
+    touch "$VMFIX_MARK"
+    say "VM fix applied to the image (fresh start state)."
+    return 0
+  fi
+  say "WARNING: could not patch the image. Details: $w/debugfs.log" >&2
+  tail -n 5 "$w/debugfs.log" >&2 || true
+  return 1
+}
+
+errors() {
+  say "== lines about Denial / graphics in the console log =="
+  grep -iE "denial|abort|panic|vulkan|EGL|GBM|flutter|wayland|segfault|core dumped|drm" "$SERIAL" 2>/dev/null | tail -n 60 \
+    || say "(nothing yet; is the VM running? try: bash $0 log)"
+}
+
 DEVHELP=""
 DEV_KNOWN=0
 load_devices() {
@@ -276,6 +334,7 @@ has_dev() { [ "$DEV_KNOWN" = 0 ] || grep -q "name \"$1\"" <<<"$DEVHELP"; }
 boot() {
   [ -e "$OVERLAY" ] || die "no disk yet; run: bash $0 fetch"
   if vm_running; then die "VM already running"; fi
+  if [ ! -f "$VMFIX_MARK" ]; then apply_vmfix || say "WARNING: continuing without the VM fix." >&2; fi
   local kernel
   if ! kernel="$(resolve_kernel 1)"; then no_kernel_help; exit 2; fi
 
@@ -374,6 +433,7 @@ doctor() {
   if [ -s "$DIR/vm-kernel" ]; then say "${ok}VM kernel present"
   elif [ -n "${KERNEL:-}" ] && [ -r "${KERNEL:-}" ]; then say "${ok}custom kernel: $KERNEL"
   else say "${no}VM kernel missing"; next="${next:-bash $0 kernel   (after the 'Build VM kernel' workflow finished)}"; fi
+  if [ -f "$VMFIX_MARK" ]; then say "${ok}VM fix applied to the image"; else say "${no}VM fix not applied yet (done automatically on boot)"; fi
   if vm_running; then say "${ok}VM process running"; else say "${no}VM not running"; fi
   if port_open "$VNC_PORT"; then say "${ok}screen server answers on port $VNC_PORT"; else say "${no}nothing on port $VNC_PORT"; fi
   local free; free="$(avail_gb "$HOME")"
@@ -409,6 +469,8 @@ main() {
     reset)   reset ;;
     clean)   clean ;;
     log)     tail -f "$SERIAL" ;;
+    errors)  errors ;;
+    fixup)   stop || true; rm -f "$VMFIX_MARK"; apply_vmfix ;;
     report)  report ;;
     *)       sed -n '2,15p' "$0" ;;
   esac

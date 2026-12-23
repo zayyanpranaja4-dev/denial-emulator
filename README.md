@@ -31,6 +31,12 @@ Phone only? In Termux: `pkg install git unzip`, `termux-setup-storage`, unzip th
   Or download `Image` yourself and put its path in the app's "Custom kernel" field.
 * **Check status** prints a checklist and the next step.
 
+## Version 1.2: Denial start fix
+* In a VM, `denial.service` aborted (exit 134) because the phone image configures Denial for a phone GPU/CPU.
+  The script now patches the image once (software GLES, no Vulkan, no phone CPU placement) and recreates the
+  overlay. Boot output and service errors are forwarded to the screen and `serial.log`.
+* `bash denial-mobile-vm.sh errors` prints the Denial/graphics related lines of the console log.
+
 ## Known limits
 * No KVM on most phones: everything is emulated, so expect it to be slow.
 * The phone image ships without a generic kernel. If **Start** fails, run **Diagnostics** and, if needed, set a
