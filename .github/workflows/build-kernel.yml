@@ -59,4 +59,5 @@ jobs:
           tag_name: kernel-v1
           name: VM kernel (ARM64, Linux 6.12)
           body: Generic ARM64 kernel for the Denial Mobile Emulator (QEMU virt).
+          make_latest: false
           files: Image

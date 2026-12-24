@@ -1,5 +1,6 @@
 package org.denialemu.mobile;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -19,6 +20,19 @@ public final class TermuxBridge {
 
     private TermuxBridge() {}
 
+    /** The helper script bundled in the APK (assets/denial-mobile-vm.sh). */
+    public static String loadScript(Context c) {
+        try (java.io.InputStream in = c.getAssets().open("denial-mobile-vm.sh")) {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            return new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            return "";
+        }
+    }
+
     public static boolean isInstalled(Context c) {
         try {
             c.getPackageManager().getPackageInfo(PACKAGE, 0);
@@ -32,31 +46,37 @@ public final class TermuxBridge {
         return c.checkSelfPermission(PERMISSION) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** bash -c wrapper: writes the script, exports the KEY=VALUE lines of $2, then runs the sub-command. */
+    static String buildWrapper(String bashPath) {
+        return "d=\"$HOME/denial-mobile-vm\"; mkdir -p \"$d\"; "
+                + "printf '%s' \"$1\" > \"$d/denial-mobile-vm.sh\"; "
+                + "while IFS= read -r l; do case \"$l\" in [A-Z_]*=*) export \"$l\";; esac; done <<< \"$2\"; "
+                + "shift 2; exec " + bashPath + " \"$d/denial-mobile-vm.sh\" \"$@\"";
+    }
+
     /**
-     * Writes the script into Termux's home, then runs it with the given sub-command.
-     *
+     * @param env        KEY=VALUE lines (see Prefs.buildEnv), may be empty
      * @param background true = no terminal window; false = opens a Termux session so progress is visible
+     * @param result     optional PendingIntent that receives stdout/exit code (background commands only)
      * @return null on success, otherwise a human-readable error
      */
-    public static String run(Context c, String script, String kernelPath, boolean background, String subcommand) {
-        String wrapper = "d=\"$HOME/denial-mobile-vm\"; mkdir -p \"$d\"; "
-                + "printf '%s' \"$1\" > \"$d/denial-mobile-vm.sh\"; "
-                + "if [ -n \"$2\" ]; then export KERNEL=\"$2\"; fi; "
-                + "shift 2; exec " + BASH + " \"$d/denial-mobile-vm.sh\" \"$@\"";
+    public static String run(Context c, String script, String env, boolean background, String subcommand,
+                             PendingIntent result) {
         Intent i = new Intent();
         i.setClassName(PACKAGE, "com.termux.app.RunCommandService");
         i.setAction("com.termux.RUN_COMMAND");
         i.putExtra("com.termux.RUN_COMMAND_PATH", BASH);
         i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS",
-                new String[] {"-c", wrapper, "_", script, kernelPath == null ? "" : kernelPath, subcommand});
+                new String[] {"-c", buildWrapper(BASH), "_", script, env == null ? "" : env, subcommand});
         i.putExtra("com.termux.RUN_COMMAND_WORKDIR", HOME);
         i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", background);
         i.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0");
+        if (result != null) i.putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", result);
         try {
             c.startService(i);
             return null;
         } catch (SecurityException e) {
-            return "Termux refused the command. Grant the permission and enable allow-external-apps in Termux.";
+            return "denied";
         } catch (RuntimeException e) {
             try {
                 c.startForegroundService(i);
@@ -65,5 +85,13 @@ public final class TermuxBridge {
                 return "Could not reach Termux: " + e2.getMessage();
             }
         }
+    }
+
+    /** Background command whose output comes back to {@link TermuxResultReceiver}. */
+    public static String runForResult(Context c, String script, String env, String subcommand) {
+        Intent back = new Intent(c, TermuxResultReceiver.class);
+        PendingIntent pi = PendingIntent.getBroadcast(c, 4242, back,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+        return run(c, script, env, true, subcommand, pi);
     }
 }

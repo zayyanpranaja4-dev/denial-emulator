@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# denial-mobile-vm.sh (v3) — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
+# denial-mobile-vm.sh (v3.2) — emulate Denial Mobile (the real phone image) in QEMU, from Termux.
 #
 # Source: https://manual.denialwm.org/docs/install-on-a-phone/
 #   denial-mobile-<ver>.zip holds userdata.img (the Arch Linux ARM system with Denial, apps, Droidloom).
@@ -9,7 +9,7 @@
 # Usage:
 #   bash denial-mobile-vm.sh up        # EASY MODE: does everything that is still missing, then starts the VM
 #   bash denial-mobile-vm.sh doctor    # checklist + what to do next
-#   bash denial-mobile-vm.sh setup|fetch|kernel|boot|stop|reset|log|errors|report|clean
+#   bash denial-mobile-vm.sh setup|fetch|kernel|boot|stop|reset|log|errors|diag|report|clean
 #
 # Needs ~12 GB free storage. VNC display: localhost:5901 (the app shows it for you).
 # Override the kernel with: KERNEL=/path/to/Image bash denial-mobile-vm.sh boot
@@ -26,19 +26,21 @@ RAW="$DIR/system.raw"
 OVERLAY="$DIR/overlay.qcow2"
 PIDFILE="$DIR/qemu.pid"
 SERIAL="$DIR/serial.log"
-VMFIX_MARK="$DIR/.vmfix-v1"
+VMFIX_MARK="$DIR/.vmfix-v3"
 
 VM_CPUS="${VM_CPUS:-4}"
 VM_RAM="${VM_RAM:-3072}"                   # MiB
 VM_CPU_MODEL="${VM_CPU_MODEL:-cortex-a72}" # 'max' enables slow pointer-auth emulation; avoid
-RES_X="${RES_X:-720}"
-RES_Y="${RES_Y:-1440}"
+RES_X="${RES_X:-540}"
+RES_Y="${RES_Y:-1080}"
 VNC_DISPLAY="${VNC_DISPLAY:-1}"            # VNC port = 5900 + this
 VNC_PORT=$((5900 + VNC_DISPLAY))
 TB_SIZE="${TB_SIZE:-512}"                  # TCG translation cache, MiB
 # fstab=no: ignore the phone's /etc/fstab (its partitions do not exist in a VM).
 # forward_to_kmsg: service output (e.g. why denial.service crashes) ends up in serial.log and on screen.
 KERNEL_APPEND="${KERNEL_APPEND:-root=/dev/vda rw rootwait console=tty0 console=ttyAMA0 consoleblank=0 loglevel=7 fstab=no systemd.journald.forward_to_kmsg=1 systemd.journald.max_level_kmsg=info systemd.setenv=LIBGL_ALWAYS_SOFTWARE=1 systemd.setenv=DENIAL_NO_VULKAN=1}"
+
+if [ -n "${KERNEL:-}" ]; then KERNEL="${KERNEL/#\~/$HOME}"; fi
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -287,9 +289,51 @@ CONF
   cat > "$w/zz-vm.conf" <<'CONF'
 [Service]
 Environment=DENIAL_CPU_PLACEMENT=0
+Environment=DENIAL_RENDER_AHEAD=0
 Environment=DENIAL_NO_VULKAN=1
 Environment=LIBGL_ALWAYS_SOFTWARE=1
 CONF
+  cat > "$w/denial-diag.sh" <<'DIAG'
+#!/bin/sh
+# Denial Mobile Emulator: explain why denial.service is not up, a few times after boot.
+for delay in 90 200 400 800; do
+  sleep "$delay"
+  echo "=== DENIAL-DIAG uptime=$(cut -d' ' -f1 /proc/uptime) ==="
+  systemctl show denial.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus -p User 2>&1
+  journalctl -b -u denial.service --no-pager -n 40 -o cat 2>&1 | tail -n 40
+  U=$(systemctl show denial.service -p User --value 2>/dev/null)
+  if [ -n "$U" ] && command -v denial-session >/dev/null 2>&1; then
+    echo "--- denial-session --check as $U ---"
+    timeout 60 runuser -u "$U" -- denial-session --check 2>&1 | head -n 40
+  fi
+  echo "--- devices ---"
+  ls -l /dev/dri /dev/input /dev/fb0 /dev/tty1 2>&1 | head -n 30
+  for c in /sys/class/drm/card*-*; do
+    [ -e "$c/status" ] && echo "$c: $(cat "$c/status") $(head -n1 "$c/modes" 2>/dev/null)"
+  done
+  echo "--- udev / seat ---"
+  for n in /dev/dri/card0 /dev/dri/renderD128; do
+    [ -e "$n" ] && udevadm info -q property -n "$n" 2>&1 | grep -E 'DEVNAME|ID_SEAT|TAGS|ID_PATH|DRIVER'
+  done
+  loginctl seat-status seat0 --no-pager 2>&1 | head -n 40
+  loginctl list-sessions --no-legend 2>&1 | head -n 5
+  free -m | sed -n '1,2p'
+done
+DIAG
+  cat > "$w/denial-diag.service" <<'UNIT'
+[Unit]
+Description=Denial Mobile Emulator diagnostics
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/local/bin/denial-diag.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
+UNIT
   {
     echo "rm /etc/denial/session.conf"
     echo "write $w/session.conf /etc/denial/session.conf"
@@ -300,10 +344,22 @@ CONF
     echo "rm /etc/systemd/system/denial.service.d/zz-vm.conf"
     echo "write $w/zz-vm.conf /etc/systemd/system/denial.service.d/zz-vm.conf"
     echo "set_inode_field /etc/systemd/system/denial.service.d/zz-vm.conf mode 0100644"
+    echo "mkdir /usr/local"
+    echo "mkdir /usr/local/bin"
+    echo "rm /usr/local/bin/denial-diag.sh"
+    echo "write $w/denial-diag.sh /usr/local/bin/denial-diag.sh"
+    echo "set_inode_field /usr/local/bin/denial-diag.sh mode 0100755"
+    echo "rm /etc/systemd/system/denial-diag.service"
+    echo "write $w/denial-diag.service /etc/systemd/system/denial-diag.service"
+    echo "set_inode_field /etc/systemd/system/denial-diag.service mode 0100644"
+    echo "mkdir /etc/systemd/system/multi-user.target.wants"
+    echo "rm /etc/systemd/system/multi-user.target.wants/denial-diag.service"
+    echo "symlink /etc/systemd/system/multi-user.target.wants/denial-diag.service /etc/systemd/system/denial-diag.service"
   } > "$w/cmds"
   debugfs -w -f "$w/cmds" "$RAW" > "$w/debugfs.log" 2>&1 || true
   if debugfs -R "cat /etc/systemd/system/denial.service.d/zz-vm.conf" "$RAW" 2>/dev/null | grep -q 'DENIAL_CPU_PLACEMENT=0' \
-     && debugfs -R "cat /etc/denial/session.conf" "$RAW" 2>/dev/null | grep -q '^DENIAL_NO_VULKAN=1'; then
+     && debugfs -R "cat /etc/denial/session.conf" "$RAW" 2>/dev/null | grep -q '^DENIAL_NO_VULKAN=1' \
+     && debugfs -R "stat /etc/systemd/system/multi-user.target.wants/denial-diag.service" "$RAW" 2>/dev/null | grep -q 'symlink'; then
     say "Checking the patched image (can take a minute)..."
     e2fsck -fy "$RAW" >/dev/null 2>&1 || true
     rm -f "$OVERLAY"
@@ -315,6 +371,12 @@ CONF
   say "WARNING: could not patch the image. Details: $w/debugfs.log" >&2
   tail -n 5 "$w/debugfs.log" >&2 || true
   return 1
+}
+
+diag() {
+  say "== Denial diagnostics collected inside the VM (appear 1.5, 5, 12 and 25 minutes after boot) =="
+  awk '/DENIAL-DIAG/{p=1} p' "$SERIAL" 2>/dev/null | tail -n 120 || true
+  [ -s "$SERIAL" ] || say "(no log yet; is the VM running?)"
 }
 
 errors() {
@@ -470,6 +532,9 @@ main() {
     clean)   clean ;;
     log)     tail -f "$SERIAL" ;;
     errors)  errors ;;
+    diag)    diag ;;
+    ping)    say "termux-link-ok" ;;
+    version) say "denial-mobile-vm v3.2" ;;
     fixup)   stop || true; rm -f "$VMFIX_MARK"; apply_vmfix ;;
     report)  report ;;
     *)       sed -n '2,15p' "$0" ;;

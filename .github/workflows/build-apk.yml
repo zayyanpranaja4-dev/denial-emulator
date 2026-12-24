@@ -1,9 +1,12 @@
 name: Build APK
 
+# Builds a signed APK on every push to main and publishes it as release v<versionName>.
+# The signing key is generated once, stored ENCRYPTED in signing/keystore.enc and unlocked with the
+# repository secret SIGNING_PASSPHRASE. A fixed key lets new versions install over old ones.
+
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -25,12 +28,49 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
+      - name: Prepare signing key
+        env:
+          SIGNING_PASSPHRASE: ${{ secrets.SIGNING_PASSPHRASE }}
+        run: |
+          set -e
+          if [ -z "$SIGNING_PASSPHRASE" ]; then
+            echo "::error title=Missing secret::Add a repository secret named SIGNING_PASSPHRASE (Settings > Secrets and variables > Actions > New repository secret). Use any long random text. It lets new versions install over old ones."
+            exit 1
+          fi
+          KS="$RUNNER_TEMP/denial.jks"
+          if [ -f signing/keystore.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in signing/keystore.enc -out "$KS" -pass env:SIGNING_PASSPHRASE
+          else
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias denial -keyalg RSA -keysize 3072 \
+              -validity 36500 -storepass "$SIGNING_PASSPHRASE" -keypass "$SIGNING_PASSPHRASE" \
+              -dname "CN=Denial Emulator, O=Unofficial"
+            mkdir -p signing
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$KS" -out signing/keystore.enc -pass env:SIGNING_PASSPHRASE
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing/keystore.enc
+            git commit -m "Add encrypted signing key"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
+      - name: Build APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_PASSPHRASE }}
         run: gradle --no-daemon assembleDebug
+
+      - name: Show signing certificate
+        run: |
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | head -n 3 || true
+
+      - name: Read version
+        id: ver
+        run: echo "v=$(grep -oP "versionName '\K[^']+" app/build.gradle)" >> "$GITHUB_OUTPUT"
 
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk DenialMobileEmulator.apk
@@ -40,8 +80,11 @@ jobs:
           name: DenialMobileEmulator-apk
           path: DenialMobileEmulator.apk
 
-      - name: Publish release (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: Denial Emulator v${{ steps.ver.outputs.v }}
+          body_path: RELEASE_NOTES.md
           files: DenialMobileEmulator.apk
+          make_latest: true

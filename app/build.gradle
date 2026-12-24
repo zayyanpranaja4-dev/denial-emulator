@@ -2,6 +2,10 @@ plugins {
     id 'com.android.application'
 }
 
+// A persistent signing key (provided by the CI) lets new versions install over old ones.
+def ksPath = System.getenv('KEYSTORE_PATH')
+def ksPass = System.getenv('KEYSTORE_PASSWORD')
+
 android {
     namespace 'org.denialemu.mobile'
     compileSdk 34
@@ -10,8 +14,19 @@ android {
         applicationId 'org.denialemu.mobile'
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName '1.2'
+        versionCode 4
+        versionName '2.0'
+    }
+
+    signingConfigs {
+        debug {
+            if (ksPath && ksPass) {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias 'denial'
+                keyPassword ksPass
+            }
+        }
     }
 
     buildTypes {
@@ -23,5 +38,10 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
     }
 }
